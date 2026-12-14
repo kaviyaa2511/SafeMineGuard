@@ -20,6 +20,12 @@ The project consists of two independent ESP32 modules:
 
 This module monitors the physical condition and safety of mine workers.
 
+## Circuit Diagram
+
+![Smart MineGuard Circuit](Circuit/circuit.png)
+
+**Figure 1: Smart MineGuard – Dual ESP32 Circuit Simulation**
+
 **Features:**
 
 - Heart Rate Monitoring (BPM)
