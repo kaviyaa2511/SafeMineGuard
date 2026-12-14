@@ -1,0 +1,1005 @@
+{
+  "format": "velxio-project",
+  "version": 1,
+  "exportedAt": "2026-12-14T11:48:08.883Z",
+  "name": "workermine",
+  "boards": [
+    {
+      "id": "esp32",
+      "boardKind": "esp32",
+      "x": 302.3763806431218,
+      "y": -22.000000000000004,
+      "activeFileGroupId": "group-esp32",
+      "languageMode": "espidf",
+      "serialBaudRate": 0
+    },
+    {
+      "id": "esp32-2",
+      "boardKind": "esp32",
+      "x": 750.0307845118649,
+      "y": -71.18148201984353,
+      "activeFileGroupId": "group-esp32-2",
+      "languageMode": "espidf",
+      "serialBaudRate": 0
+    }
+  ],
+  "fileGroups": {
+    "group-esp32": [
+      {
+        "name": "main.c",
+        "content": "#include <stdio.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <math.h>\n#include <string.h>\n\n#include \"freertos/FreeRTOS.h\"\n#include \"freertos/task.h\"\n\n#include \"driver/gpio.h\"\n#include \"driver/adc.h\"\n#include \"driver/i2c.h\"\n#include \"driver/uart.h\"\n\n#include \"esp_log.h\"\n\n\n/* =========================================================\n   WORKER ESP32 PIN CONFIGURATION\n   ========================================================= */\n\n/* Heart Rate potentiometer */\n#define HEART_RATE_ADC       ADC1_CHANNEL_6      // GPIO34\n\n/* SpO2 potentiometer */\n#define SPO2_ADC             ADC1_CHANNEL_7      // GPIO35\n\n/* MPU6050 */\n#define MPU6050_SDA          GPIO_NUM_21\n#define MPU6050_SCL          GPIO_NUM_22\n\n/* Panic button */\n#define PANIC_BUTTON_GPIO    GPIO_NUM_27\n\n\n/* =========================================================\n   COMMUNICATION WITH ENVIRONMENTAL ESP32\n   =========================================================\n\n   ONE-WAY COMMUNICATION\n\n   Worker ESP32:\n       GPIO25 = TX\n\n   Environmental ESP32:\n       GPIO26 = RX\n\n   Connections:\n\n       Worker GPIO25 TX\n              |\n              |\n              +-----------------> Environmental GPIO26 RX\n\n       Worker GND\n              |\n              +-----------------> Environmental GND\n\n   Worker GPIO26 is NOT USED.\n   Environmental GPIO25 is NOT USED.\n\n   ========================================================= */\n\n#define ENV_UART            UART_NUM_2\n\n#define ENV_UART_TX         GPIO_NUM_25\n#define ENV_UART_BAUD       9600\n\n#define ENV_UART_BUF_SIZE   512\n\n\n/* =========================================================\n   MPU6050\n   ========================================================= */\n\n#define MPU6050_ADDR          0x68\n\n#define MPU6050_PWR_MGMT_1    0x6B\n#define MPU6050_WHO_AM_I      0x75\n#define MPU6050_ACCEL_XOUT_H  0x3B\n#define MPU6050_TEMP_OUT_H    0x41\n\n#define I2C_PORT              I2C_NUM_0\n\n#define FALL_THRESHOLD_G      2.5f\n\n#define DEFAULT_TEMPERATURE   36.5f\n\n\n/* =========================================================\n   TAG\n   ========================================================= */\n\nstatic const char *TAG = \"MineGuard\";\n\n\n/* =========================================================\n   WORKER DATA\n   ========================================================= */\n\ntypedef struct\n{\n    float heart_rate;\n    float spo2;\n    float temperature;\n\n    bool fall_detected;\n    bool panic_pressed;\n\n} WorkerData;\n\n\n/* =========================================================\n   HEART RATE\n   ========================================================= */\n\nstatic float read_heart_rate(void)\n{\n    int value;\n\n    value = adc1_get_raw(HEART_RATE_ADC);\n\n    /*\n       Potentiometer:\n\n       0    -> 40 BPM\n       4095 -> 160 BPM\n    */\n\n    return 40.0f +\n           ((float)value / 4095.0f) * 120.0f;\n}\n\n\n/* =========================================================\n   SPO2\n   ========================================================= */\n\nstatic float read_spo2(void)\n{\n    int value;\n\n    value = adc1_get_raw(SPO2_ADC);\n\n    /*\n       Potentiometer:\n\n       0    -> 85%\n       4095 -> 100%\n    */\n\n    return 85.0f +\n           ((float)value / 4095.0f) * 15.0f;\n}\n\n\n/* =========================================================\n   MPU6050 WRITE\n   ========================================================= */\n\nstatic bool mpu6050_write_register(\n    uint8_t reg,\n    uint8_t value)\n{\n    esp_err_t result;\n\n    i2c_cmd_handle_t command =\n        i2c_cmd_link_create();\n\n    i2c_master_start(command);\n\n    i2c_master_write_byte(\n        command,\n        (MPU6050_ADDR << 1) |\n        I2C_MASTER_WRITE,\n        true\n    );\n\n    i2c_master_write_byte(\n        command,\n        reg,\n        true\n    );\n\n    i2c_master_write_byte(\n        command,\n        value,\n        true\n    );\n\n    i2c_master_stop(command);\n\n    result =\n        i2c_master_cmd_begin(\n            I2C_PORT,\n            command,\n            pdMS_TO_TICKS(100)\n        );\n\n    i2c_cmd_link_delete(command);\n\n    if (result != ESP_OK)\n    {\n        ESP_LOGE(\n            TAG,\n            \"MPU6050 write failed: %s\",\n            esp_err_to_name(result)\n        );\n    }\n\n    return result == ESP_OK;\n}\n\n\n/* =========================================================\n   MPU6050 READ\n   ========================================================= */\n\nstatic bool mpu6050_read(\n    uint8_t reg,\n    uint8_t *data,\n    size_t length)\n{\n    esp_err_t result;\n\n    if (length == 0)\n    {\n        return false;\n    }\n\n    i2c_cmd_handle_t command =\n        i2c_cmd_link_create();\n\n    i2c_master_start(command);\n\n    i2c_master_write_byte(\n        command,\n        (MPU6050_ADDR << 1) |\n        I2C_MASTER_WRITE,\n        true\n    );\n\n    i2c_master_write_byte(\n        command,\n        reg,\n        true\n    );\n\n    i2c_master_start(command);\n\n    i2c_master_write_byte(\n        command,\n        (MPU6050_ADDR << 1) |\n        I2C_MASTER_READ,\n        true\n    );\n\n    if (length > 1)\n    {\n        i2c_master_read(\n            command,\n            data,\n            length - 1,\n            I2C_MASTER_ACK\n        );\n    }\n\n    i2c_master_read_byte(\n        command,\n        data + length - 1,\n        I2C_MASTER_NACK\n    );\n\n    i2c_master_stop(command);\n\n    result =\n        i2c_master_cmd_begin(\n            I2C_PORT,\n            command,\n            pdMS_TO_TICKS(100)\n        );\n\n    i2c_cmd_link_delete(command);\n\n    if (result != ESP_OK)\n    {\n        ESP_LOGE(\n            TAG,\n            \"MPU6050 read failed: %s\",\n            esp_err_to_name(result)\n        );\n    }\n\n    return result == ESP_OK;\n}\n\n\n/* =========================================================\n   WORKER TEMPERATURE\n   ========================================================= */\n\nstatic float read_temperature(void)\n{\n    uint8_t raw[2];\n\n    if (!mpu6050_read(\n            MPU6050_TEMP_OUT_H,\n            raw,\n            2))\n    {\n        return DEFAULT_TEMPERATURE;\n    }\n\n    int16_t raw_temp =\n        (int16_t)(\n            ((uint16_t)raw[0] << 8)\n            |\n            raw[1]\n        );\n\n    return\n        ((float)raw_temp / 340.0f)\n        +\n        36.53f;\n}\n\n\n/* =========================================================\n   FALL DETECTION\n   ========================================================= */\n\nstatic bool read_fall(void)\n{\n    uint8_t raw[6];\n\n    if (!mpu6050_read(\n            MPU6050_ACCEL_XOUT_H,\n            raw,\n            6))\n    {\n        return false;\n    }\n\n    int16_t ax =\n        (int16_t)(\n            ((uint16_t)raw[0] << 8)\n            |\n            raw[1]\n        );\n\n    int16_t ay =\n        (int16_t)(\n            ((uint16_t)raw[2] << 8)\n            |\n            raw[3]\n        );\n\n    int16_t az =\n        (int16_t)(\n            ((uint16_t)raw[4] << 8)\n            |\n            raw[5]\n        );\n\n    /*\n       MPU6050 default ±2g\n\n       16384 LSB = 1g\n    */\n\n    float gx =\n        ax / 16384.0f;\n\n    float gy =\n        ay / 16384.0f;\n\n    float gz =\n        az / 16384.0f;\n\n    float magnitude =\n        sqrtf(\n            gx * gx +\n            gy * gy +\n            gz * gz\n        );\n\n    return magnitude > FALL_THRESHOLD_G;\n}\n\n\n/* =========================================================\n   PANIC BUTTON\n   ========================================================= */\n\nstatic bool read_panic(void)\n{\n    /*\n       INPUT_PULLUP\n\n       Not pressed = HIGH\n       Pressed     = LOW\n    */\n\n    return\n        gpio_get_level(\n            PANIC_BUTTON_GPIO\n        ) == 0;\n}\n\n\n/* =========================================================\n   GET WORKER DATA\n   ========================================================= */\n\nWorkerData get_worker_data(void)\n{\n    WorkerData data;\n\n    data.heart_rate =\n        read_heart_rate();\n\n    data.spo2 =\n        read_spo2();\n\n    data.temperature =\n        read_temperature();\n\n    data.fall_detected =\n        read_fall();\n\n    data.panic_pressed =\n        read_panic();\n\n    return data;\n}\n\n\n/* =========================================================\n   UART INITIALIZATION\n   ========================================================= */\n\nstatic void environmental_uart_init(void)\n{\n    const uart_config_t uart_config =\n    {\n        .baud_rate =\n            ENV_UART_BAUD,\n\n        .data_bits =\n            UART_DATA_8_BITS,\n\n        .parity =\n            UART_PARITY_DISABLE,\n\n        .stop_bits =\n            UART_STOP_BITS_1,\n\n        .flow_ctrl =\n            UART_HW_FLOWCTRL_DISABLE,\n\n        .source_clk =\n            UART_SCLK_DEFAULT\n    };\n\n\n    /*\n       IMPORTANT:\n\n       RX IS NOT USED.\n\n       Only GPIO25 is configured as TX.\n    */\n\n    uart_driver_install(\n        ENV_UART,\n        ENV_UART_BUF_SIZE,\n        0,\n        0,\n        NULL,\n        0\n    );\n\n\n    uart_param_config(\n        ENV_UART,\n        &uart_config\n    );\n\n\n    uart_set_pin(\n        ENV_UART,\n\n        GPIO_NUM_25,          // TX\n\n        UART_PIN_NO_CHANGE,   // NO RX\n\n        UART_PIN_NO_CHANGE,\n        UART_PIN_NO_CHANGE\n    );\n\n\n    ESP_LOGI(\n        TAG,\n        \"Worker UART initialized\"\n    );\n\n    ESP_LOGI(\n        TAG,\n        \"TX = GPIO25\"\n    );\n\n    ESP_LOGI(\n        TAG,\n        \"RX = NOT USED\"\n    );\n}\n\n\n/* =========================================================\n   SEND WORKER DATA TO ENVIRONMENTAL ESP32\n   ========================================================= */\n\nstatic void send_worker_data(\n    WorkerData data)\n{\n    char message[128];\n\n    /*\n       Format:\n\n       HR,SPO2,TEMP,FALL,PANIC\n\n       Example:\n\n       85.50,97.50,36.53,0,0\n    */\n\n    snprintf(\n        message,\n        sizeof(message),\n\n        \"%.2f,%.2f,%.2f,%d,%d\\n\",\n\n        data.heart_rate,\n        data.spo2,\n        data.temperature,\n        data.fall_detected,\n        data.panic_pressed\n    );\n\n\n    uart_write_bytes(\n        ENV_UART,\n        message,\n        strlen(message)\n    );\n}\n\n\n/* =========================================================\n   DISPLAY WORKER DATA\n   ========================================================= */\n\nstatic void display_worker_data(\n    WorkerData data)\n{\n    printf(\"\\n\");\n\n    printf(\n        \"------------- WORKER DATA -------------\\n\"\n    );\n\n    printf(\n        \"Heart Rate : %.2f BPM\\n\",\n        data.heart_rate\n    );\n\n    printf(\n        \"SpO2       : %.2f %%\\n\",\n        data.spo2\n    );\n\n    printf(\n        \"Temperature: %.2f C\\n\",\n        data.temperature\n    );\n\n    printf(\n        \"Fall       : %d\\n\",\n        data.fall_detected\n    );\n\n    printf(\n        \"Panic      : %d\\n\",\n        data.panic_pressed\n    );\n\n    printf(\n        \"----------------------------------------\\n\"\n    );\n}\n\n\n/* =========================================================\n   MPU6050 INITIALIZATION\n   ========================================================= */\n\nstatic void mpu6050_init(void)\n{\n    i2c_config_t config =\n    {\n        .mode =\n            I2C_MODE_MASTER,\n\n        .sda_io_num =\n            MPU6050_SDA,\n\n        .scl_io_num =\n            MPU6050_SCL,\n\n        .sda_pullup_en =\n            GPIO_PULLUP_ENABLE,\n\n        .scl_pullup_en =\n            GPIO_PULLUP_ENABLE,\n\n        .master.clk_speed =\n            100000\n    };\n\n\n    esp_err_t err;\n\n\n    err =\n        i2c_param_config(\n            I2C_PORT,\n            &config\n        );\n\n\n    if (err != ESP_OK)\n    {\n        ESP_LOGE(\n            TAG,\n            \"I2C configuration failed\"\n        );\n\n        return;\n    }\n\n\n    err =\n        i2c_driver_install(\n            I2C_PORT,\n            config.mode,\n            0,\n            0,\n            0\n        );\n\n\n    if (err != ESP_OK)\n    {\n        ESP_LOGE(\n            TAG,\n            \"I2C driver installation failed\"\n        );\n\n        return;\n    }\n\n\n    /* Wake MPU6050 */\n\n    if (\n        mpu6050_write_register(\n            MPU6050_PWR_MGMT_1,\n            0x00\n        )\n    )\n    {\n        uint8_t who_am_i = 0;\n\n\n        if (\n            mpu6050_read(\n                MPU6050_WHO_AM_I,\n                &who_am_i,\n                1\n            )\n        )\n        {\n            ESP_LOGI(\n                TAG,\n                \"MPU6050 WHO_AM_I = 0x%02X\",\n                who_am_i\n            );\n        }\n    }\n}\n\n\n/* =========================================================\n   SENSOR INITIALIZATION\n   ========================================================= */\n\nstatic void sensors_init(void)\n{\n    /* Heart rate */\n\n    adc1_config_width(\n        ADC_WIDTH_BIT_12\n    );\n\n    adc1_config_channel_atten(\n        HEART_RATE_ADC,\n        ADC_ATTEN_DB_11\n    );\n\n\n    /* SpO2 */\n\n    adc1_config_channel_atten(\n        SPO2_ADC,\n        ADC_ATTEN_DB_11\n    );\n\n\n    /* Panic button */\n\n    gpio_set_direction(\n        PANIC_BUTTON_GPIO,\n        GPIO_MODE_INPUT\n    );\n\n    gpio_set_pull_mode(\n        PANIC_BUTTON_GPIO,\n        GPIO_PULLUP_ONLY\n    );\n\n\n    /* MPU6050 */\n\n    mpu6050_init();\n\n\n    /* UART */\n\n    environmental_uart_init();\n}\n\n\n/* =========================================================\n   MAIN\n   ========================================================= */\n\nvoid app_main(void)\n{\n    WorkerData worker_data;\n\n\n    sensors_init();\n\n\n    printf(\n        \"\\n\\n\"\n        \"========================================\\n\"\n        \"          SMART MINEGUARD\\n\"\n        \"========================================\\n\"\n        \"       WORKER ESP32 STARTED\\n\"\n        \"========================================\\n\"\n    );\n\n\n    while (1)\n    {\n        /*\n           Read worker sensors\n        */\n\n        worker_data =\n            get_worker_data();\n\n\n        /*\n           Display worker data\n        */\n\n        display_worker_data(\n            worker_data\n        );\n\n\n        /*\n           Send worker data to\n           Environmental ESP32\n        */\n\n        send_worker_data(\n            worker_data\n        );\n\n\n        /*\n           Emergency messages\n        */\n\n        if (worker_data.fall_detected)\n        {\n            printf(\n                \"! WARNING: FALL DETECTED\\n\"\n            );\n        }\n\n\n        if (worker_data.panic_pressed)\n        {\n            printf(\n                \"! EMERGENCY: PANIC BUTTON PRESSED\\n\"\n            );\n        }\n\n\n        printf(\n            \"Worker data sent to Environmental ESP32\\n\"\n        );\n\n\n        printf(\n            \"========================================\\n\"\n        );\n\n\n        vTaskDelay(\n            pdMS_TO_TICKS(1000)\n        );\n    }\n}"
+      }
+    ],
+    "group-esp32-2": [
+      {
+        "name": "main.c",
+        "content": "#include <stdio.h>\n#include <stdbool.h>\n#include <stdint.h>\n\n#include \"freertos/FreeRTOS.h\"\n#include \"freertos/task.h\"\n\n#include \"driver/gpio.h\"\n#include \"driver/adc.h\"\n\n#include \"esp_log.h\"\n#include \"esp_rom_sys.h\"\n\n\n/* =========================================================\n   PIN CONFIGURATION\n   ========================================================= */\n\n/* Environmental analog sensors */\n\n#define O2_CHANNEL       ADC1_CHANNEL_4      // GPIO32\n#define CH4_CHANNEL      ADC1_CHANNEL_5      // GPIO33\n#define CO_CHANNEL       ADC1_CHANNEL_6      // GPIO34\n#define DUST_CHANNEL     ADC1_CHANNEL_7      // GPIO35\n\n/* DHT22 */\n\n#define DHT_PIN          GPIO_NUM_4\n\n\n/* =========================================================\n   SAFETY LIMITS\n   ========================================================= */\n\n#define MIN_OXYGEN          19.5f\n#define CRITICAL_OXYGEN     16.0f\n\n#define HIGH_METHANE        1.0f\n#define CRITICAL_METHANE    1.5f\n\n#define HIGH_CO             50.0f\n#define CRITICAL_CO         200.0f\n\n#define HIGH_DUST           1.5f\n\n#define HIGH_TEMPERATURE    45.0f\n#define HIGH_HUMIDITY       90.0f\n\n\n/* =========================================================\n   TAG\n   ========================================================= */\n\nstatic const char *TAG = \"MINEGUARD\";\n\n\n/* =========================================================\n   ENVIRONMENTAL DATA STRUCTURE\n   ========================================================= */\n\ntypedef struct\n{\n    float oxygen;\n    float methane;\n    float carbonMonoxide;\n    float temperature;\n    float humidity;\n    float dust;\n\n} EnvironmentalData;\n\n\nEnvironmentalData environmentalData;\n\n\n/* =========================================================\n   ADC INITIALIZATION\n   ========================================================= */\n\nvoid adc_init(void)\n{\n    /*\n       ESP32 ADC1\n\n       12-bit resolution:\n       0 to 4095\n    */\n\n    adc1_config_width(ADC_WIDTH_BIT_12);\n\n\n    /*\n       Configure ADC attenuation.\n\n       DB_11 allows a larger input voltage range.\n    */\n\n    adc1_config_channel_atten(\n        O2_CHANNEL,\n        ADC_ATTEN_DB_11\n    );\n\n    adc1_config_channel_atten(\n        CH4_CHANNEL,\n        ADC_ATTEN_DB_11\n    );\n\n    adc1_config_channel_atten(\n        CO_CHANNEL,\n        ADC_ATTEN_DB_11\n    );\n\n    adc1_config_channel_atten(\n        DUST_CHANNEL,\n        ADC_ATTEN_DB_11\n    );\n}\n\n\n/* =========================================================\n   READ ADC\n   ========================================================= */\n\nuint16_t adc_read(adc1_channel_t channel)\n{\n    return adc1_get_raw(channel);\n}\n\n\n/* =========================================================\n   READ OXYGEN\n   ========================================================= */\n\nfloat read_oxygen(void)\n{\n    uint16_t raw;\n\n    raw = adc_read(O2_CHANNEL);\n\n    /*\n       Simulation mapping:\n\n       ADC 0    -> 15%\n       ADC 4095 -> 22%\n    */\n\n    return 15.0f +\n           ((float)raw / 4095.0f) * 7.0f;\n}\n\n\n/* =========================================================\n   READ METHANE\n   ========================================================= */\n\nfloat read_methane(void)\n{\n    uint16_t raw;\n\n    raw = adc_read(CH4_CHANNEL);\n\n    /*\n       Simulation mapping:\n\n       ADC 0    -> 0%\n       ADC 4095 -> 2%\n    */\n\n    return ((float)raw / 4095.0f) * 2.0f;\n}\n\n\n/* =========================================================\n   READ CARBON MONOXIDE\n   ========================================================= */\n\nfloat read_carbon_monoxide(void)\n{\n    uint16_t raw;\n\n    raw = adc_read(CO_CHANNEL);\n\n    /*\n       MQ-7 simulation mapping:\n\n       ADC 0    -> 0 ppm\n       ADC 4095 -> 250 ppm\n    */\n\n    return ((float)raw / 4095.0f) * 250.0f;\n}\n\n\n/* =========================================================\n   READ DUST\n   ========================================================= */\n\nfloat read_dust(void)\n{\n    uint16_t raw;\n\n    raw = adc_read(DUST_CHANNEL);\n\n    /*\n       Simulation mapping:\n\n       ADC 0    -> 0 mg/m3\n       ADC 4095 -> 3 mg/m3\n    */\n\n    return ((float)raw / 4095.0f) * 3.0f;\n}\n\n\n/* =========================================================\n   DHT WAIT FOR LEVEL\n   ========================================================= */\n\nstatic bool dht_wait_for_level(\n    int level,\n    uint32_t timeout_us\n)\n{\n    uint32_t elapsed = 0;\n\n    while (gpio_get_level(DHT_PIN) != level)\n    {\n        if (elapsed >= timeout_us)\n        {\n            return false;\n        }\n\n        esp_rom_delay_us(1);\n\n        elapsed++;\n    }\n\n    return true;\n}\n\n\n/* =========================================================\n   DHT22 START SIGNAL\n   ========================================================= */\n\nstatic void dht_start(void)\n{\n    /*\n       Set DHT pin as output\n    */\n\n    gpio_set_direction(\n        DHT_PIN,\n        GPIO_MODE_OUTPUT\n    );\n\n\n    /*\n       Pull LOW for at least 1 ms.\n\n       We use 2 ms.\n    */\n\n    gpio_set_level(\n        DHT_PIN,\n        0\n    );\n\n    esp_rom_delay_us(2000);\n\n\n    /*\n       Pull HIGH briefly\n    */\n\n    gpio_set_level(\n        DHT_PIN,\n        1\n    );\n\n    esp_rom_delay_us(30);\n\n\n    /*\n       Change pin to input\n    */\n\n    gpio_set_direction(\n        DHT_PIN,\n        GPIO_MODE_INPUT\n    );\n}\n\n\n/* =========================================================\n   READ ONE DHT22 BYTE\n   ========================================================= */\n\nstatic bool dht_read_byte(uint8_t *value)\n{\n    int i;\n\n    *value = 0;\n\n\n    for (i = 0; i < 8; i++)\n    {\n        /*\n           Each bit starts with LOW,\n           followed by HIGH.\n        */\n\n        if (!dht_wait_for_level(1, 100))\n        {\n            return false;\n        }\n\n\n        /*\n           DHT22:\n\n           ~26-28 us HIGH = 0\n           ~70 us HIGH    = 1\n\n           Sample after approximately 40 us.\n        */\n\n        esp_rom_delay_us(40);\n\n\n        if (gpio_get_level(DHT_PIN))\n        {\n            *value |=\n                (1 << (7 - i));\n        }\n\n\n        /*\n           Wait for LOW before next bit\n        */\n\n        if (!dht_wait_for_level(0, 100))\n        {\n            return false;\n        }\n    }\n\n    return true;\n}\n\n\n/* =========================================================\n   READ DHT22\n   ========================================================= */\n\nstatic bool dht_read(\n    float *temperature,\n    float *humidity\n)\n{\n    uint8_t data[5];\n\n    int i;\n\n\n    /* Start communication */\n\n    dht_start();\n\n\n    /*\n       DHT22 response:\n\n       LOW  ~80 us\n       HIGH ~80 us\n       LOW  ~80 us\n    */\n\n    if (!dht_wait_for_level(0, 100))\n    {\n        return false;\n    }\n\n\n    if (!dht_wait_for_level(1, 100))\n    {\n        return false;\n    }\n\n\n    if (!dht_wait_for_level(0, 100))\n    {\n        return false;\n    }\n\n\n    /*\n       Read 5 bytes\n    */\n\n    for (i = 0; i < 5; i++)\n    {\n        if (!dht_read_byte(&data[i]))\n        {\n            return false;\n        }\n    }\n\n\n    /*\n       Checksum\n    */\n\n    uint8_t checksum =\n        data[0] +\n        data[1] +\n        data[2] +\n        data[3];\n\n\n    if (checksum != data[4])\n    {\n        return false;\n    }\n\n\n    /*\n       Humidity\n\n       DHT22 stores humidity × 10\n    */\n\n    uint16_t raw_humidity =\n        ((uint16_t)data[0] << 8)\n        | data[1];\n\n\n    *humidity =\n        raw_humidity / 10.0f;\n\n\n    /*\n       Temperature\n    */\n\n    uint16_t raw_temperature =\n        ((uint16_t)(data[2] & 0x7F) << 8)\n        | data[3];\n\n\n    *temperature =\n        raw_temperature / 10.0f;\n\n\n    /*\n       Negative temperature\n    */\n\n    if (data[2] & 0x80)\n    {\n        *temperature =\n            -*temperature;\n    }\n\n\n    return true;\n}\n\n\n/* =========================================================\n   READ ALL ENVIRONMENTAL DATA\n   ========================================================= */\n\nvoid read_environmental_data(void)\n{\n    float temperature;\n    float humidity;\n\n\n    /*\n       Analog sensors\n    */\n\n    environmentalData.oxygen =\n        read_oxygen();\n\n\n    environmentalData.methane =\n        read_methane();\n\n\n    environmentalData.carbonMonoxide =\n        read_carbon_monoxide();\n\n\n    environmentalData.dust =\n        read_dust();\n\n\n    /*\n       DHT22\n    */\n\n    if (\n        dht_read(\n            &temperature,\n            &humidity\n        )\n    )\n    {\n        environmentalData.temperature =\n            temperature;\n\n        environmentalData.humidity =\n            humidity;\n    }\n    else\n    {\n        ESP_LOGW(\n            TAG,\n            \"DHT22 reading failed\"\n        );\n    }\n}\n\n\n/* =========================================================\n   CHECK ENVIRONMENTAL SAFETY\n   ========================================================= */\n\nbool check_environmental_safety(void)\n{\n    bool unsafe = false;\n\n\n    if (\n        environmentalData.oxygen\n        < MIN_OXYGEN\n    )\n    {\n        unsafe = true;\n    }\n\n\n    if (\n        environmentalData.methane\n        >= HIGH_METHANE\n    )\n    {\n        unsafe = true;\n    }\n\n\n    if (\n        environmentalData.carbonMonoxide\n        > HIGH_CO\n    )\n    {\n        unsafe = true;\n    }\n\n\n    if (\n        environmentalData.dust\n        > HIGH_DUST\n    )\n    {\n        unsafe = true;\n    }\n\n\n    if (\n        environmentalData.temperature\n        >= HIGH_TEMPERATURE\n    )\n    {\n        unsafe = true;\n    }\n\n\n    if (\n        environmentalData.humidity\n        >= HIGH_HUMIDITY\n    )\n    {\n        unsafe = true;\n    }\n\n\n    return unsafe;\n}\n\n\n/* =========================================================\n   DISPLAY ENVIRONMENTAL DATA\n   ========================================================= */\n\nvoid display_environmental_data(void)\n{\n    printf(\"\\n\");\n\n    printf(\n        \"========================================\\n\"\n    );\n\n    printf(\n        \"       SMART MINEGUARD ENVIRONMENT\\n\"\n    );\n\n    printf(\n        \"========================================\\n\"\n    );\n\n\n    printf(\n        \"Oxygen          : %.2f %%\\n\",\n        environmentalData.oxygen\n    );\n\n\n    printf(\n        \"Methane         : %.2f %%\\n\",\n        environmentalData.methane\n    );\n\n\n    printf(\n        \"Carbon Monoxide : %.2f ppm\\n\",\n        environmentalData.carbonMonoxide\n    );\n\n\n    printf(\n        \"Temperature     : %.2f C\\n\",\n        environmentalData.temperature\n    );\n\n\n    printf(\n        \"Humidity        : %.2f %% RH\\n\",\n        environmentalData.humidity\n    );\n\n\n    printf(\n        \"Dust            : %.2f mg/m3\\n\",\n        environmentalData.dust\n    );\n\n\n    printf(\n        \"----------------------------------------\\n\"\n    );\n\n\n    if (check_environmental_safety())\n    {\n        printf(\n            \"Environmental Status : UNSAFE\\n\"\n        );\n    }\n    else\n    {\n        printf(\n            \"Environmental Status : SAFE\\n\"\n        );\n    }\n\n\n    printf(\n        \"========================================\\n\"\n    );\n}\n\n\n/* =========================================================\n   DISPLAY HAZARDS\n   ========================================================= */\n\nvoid display_environmental_hazards(void)\n{\n    bool hazardDetected = false;\n\n\n    printf(\n        \"Hazard Analysis:\\n\"\n    );\n\n\n    /* ---------------- OXYGEN ---------------- */\n\n    if (\n        environmentalData.oxygen\n        < CRITICAL_OXYGEN\n    )\n    {\n        printf(\n            \"! CRITICAL LOW OXYGEN\\n\"\n        );\n\n        hazardDetected = true;\n    }\n    else if (\n        environmentalData.oxygen\n        < MIN_OXYGEN\n    )\n    {\n        printf(\n            \"! LOW OXYGEN\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- METHANE ---------------- */\n\n    if (\n        environmentalData.methane\n        >= CRITICAL_METHANE\n    )\n    {\n        printf(\n            \"! CRITICAL METHANE LEVEL\\n\"\n        );\n\n        hazardDetected = true;\n    }\n    else if (\n        environmentalData.methane\n        >= HIGH_METHANE\n    )\n    {\n        printf(\n            \"! HIGH METHANE LEVEL\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- CO ---------------- */\n\n    if (\n        environmentalData.carbonMonoxide\n        >= CRITICAL_CO\n    )\n    {\n        printf(\n            \"! SEVERE CO LEVEL\\n\"\n        );\n\n        hazardDetected = true;\n    }\n    else if (\n        environmentalData.carbonMonoxide\n        > HIGH_CO\n    )\n    {\n        printf(\n            \"! ELEVATED CO LEVEL\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- DUST ---------------- */\n\n    if (\n        environmentalData.dust\n        > HIGH_DUST\n    )\n    {\n        printf(\n            \"! EXCESSIVE DUST\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- TEMPERATURE ---------------- */\n\n    if (\n        environmentalData.temperature\n        >= HIGH_TEMPERATURE\n    )\n    {\n        printf(\n            \"! EXTREME AMBIENT TEMPERATURE\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- HUMIDITY ---------------- */\n\n    if (\n        environmentalData.humidity\n        >= HIGH_HUMIDITY\n    )\n    {\n        printf(\n            \"! HIGH HUMIDITY\\n\"\n        );\n\n        hazardDetected = true;\n    }\n\n\n    /* ---------------- NO HAZARDS ---------------- */\n\n    if (!hazardDetected)\n    {\n        printf(\n            \"No environmental hazards detected.\\n\"\n        );\n    }\n}\n\n\n/* =========================================================\n   SENSOR INITIALIZATION\n   ========================================================= */\n\nvoid sensors_init(void)\n{\n    /*\n       Initialize ADC\n    */\n\n    adc_init();\n\n\n    /*\n       Initialize DHT22 pin\n    */\n\n    gpio_set_direction(\n        DHT_PIN,\n        GPIO_MODE_INPUT\n    );\n\n\n    ESP_LOGI(\n        TAG,\n        \"Environmental sensors initialized\"\n    );\n}\n\n\n/* =========================================================\n   MAIN\n   ========================================================= */\n\nvoid app_main(void)\n{\n    /*\n       Initialize sensors\n    */\n\n    sensors_init();\n\n\n    printf(\"\\n\");\n\n    printf(\n        \"========================================\\n\"\n    );\n\n    printf(\n        \"          SMART MINEGUARD\\n\"\n    );\n\n    printf(\n        \" Environmental Monitoring Started\\n\"\n    );\n\n    printf(\n        \"========================================\\n\"\n    );\n\n\n    while (1)\n    {\n        /*\n           Read all sensors\n        */\n\n        read_environmental_data();\n\n\n        /*\n           Display sensor values\n        */\n\n        display_environmental_data();\n\n\n        /*\n           Display hazards\n        */\n\n        display_environmental_hazards();\n\n\n        /*\n           Read every 2 seconds.\n\n           DHT22 should not be read too frequently.\n        */\n\n        vTaskDelay(\n            pdMS_TO_TICKS(2000)\n        );\n    }\n}"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "potentiometer_1788287668392_zllhki7lb",
+      "metadataId": "potentiometer",
+      "x": 478.3999881744385,
+      "y": -86.10000228881836,
+      "properties": {
+        "min": 0,
+        "max": 1023,
+        "value": 777,
+        "step": 1,
+        "startDegree": -135,
+        "endDegree": 135
+      }
+    },
+    {
+      "id": "potentiometer_1788287697780_virl2nujy",
+      "metadataId": "potentiometer",
+      "x": 481.8937015533447,
+      "y": 66.3499984741211,
+      "properties": {
+        "min": 0,
+        "max": 1023,
+        "value": 739,
+        "step": 1,
+        "startDegree": -135,
+        "endDegree": 135
+      }
+    },
+    {
+      "id": "pushbutton_1788288147573_p21ywdnpt",
+      "metadataId": "pushbutton",
+      "x": 284.8937015533447,
+      "y": -114.6500015258789,
+      "properties": {
+        "color": "red",
+        "pressed": false,
+        "label": "",
+        "xray": false
+      }
+    },
+    {
+      "id": "mpu6050_1788288236230_37rfdriex",
+      "metadataId": "mpu6050",
+      "x": 376.8937015533447,
+      "y": -138.6500015258789,
+      "properties": {
+        "led1": false
+      }
+    },
+    {
+      "id": "potentiometer_1788844871685_9hf8mxtt1",
+      "metadataId": "potentiometer",
+      "x": 636.80651810565,
+      "y": -216.76084602551177,
+      "properties": {
+        "min": 0,
+        "max": 1023,
+        "value": 0,
+        "step": 1,
+        "startDegree": -135,
+        "endDegree": 135
+      }
+    },
+    {
+      "id": "dfr_mq7_co_1788845072473_6orzv65q1",
+      "metadataId": "dfr-mq7-co",
+      "x": 1004.7980105365054,
+      "y": -186.1429858471061,
+      "properties": {}
+    },
+    {
+      "id": "potentiometer_1788845618975_p4bik1z7y",
+      "metadataId": "potentiometer",
+      "x": 744.2512594918911,
+      "y": -220.1843912657722,
+      "properties": {
+        "min": 0,
+        "max": 1023,
+        "value": 0,
+        "step": 1,
+        "startDegree": -135,
+        "endDegree": 135
+      }
+    },
+    {
+      "id": "potentiometer_1788846346463_h1w2fiikz",
+      "metadataId": "potentiometer",
+      "x": 858.7792585023408,
+      "y": -216.84495453697392,
+      "properties": {
+        "min": 0,
+        "max": 1023,
+        "value": 0,
+        "step": 1,
+        "startDegree": -135,
+        "endDegree": 135
+      }
+    },
+    {
+      "id": "dht22_1788846485859_c3mqt4fgu",
+      "metadataId": "dht22",
+      "x": 1025.8100608851112,
+      "y": 26.509377411206117,
+      "properties": {}
+    }
+  ],
+  "wires": [
+    {
+      "waypoints": [
+        {
+          "x": 513.3999881744385,
+          "y": -38.650001525878906
+        },
+        {
+          "x": 287.8937015533447,
+          "y": -38.650001525878906
+        },
+        {
+          "x": 287.8937015533447,
+          "y": 172
+        }
+      ],
+      "id": "wire-1788287845452",
+      "start": {
+        "componentId": "potentiometer_1788287668392_zllhki7lb",
+        "pinName": "GND",
+        "x": 513.3999881744385,
+        "y": -11.60000228881836
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 308.3763806431218,
+        "y": 172
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 533.3999881744385,
+          "y": 1.3499984741210938
+        },
+        {
+          "x": 463.8937015533447,
+          "y": 1.3499984741210938
+        },
+        {
+          "x": 463.8937015533447,
+          "y": 185
+        }
+      ],
+      "id": "wire-1788287864069",
+      "start": {
+        "componentId": "potentiometer_1788287668392_zllhki7lb",
+        "pinName": "VCC",
+        "x": 533.3999881744385,
+        "y": -11.60000228881836
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "3V3",
+        "x": 436.3763806431218,
+        "y": 185
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 275.8937015533447,
+          "y": 45
+        },
+        {
+          "x": 275.8937015533447,
+          "y": 263.3499984741211
+        },
+        {
+          "x": 475.8937015533447,
+          "y": 263.3499984741211
+        },
+        {
+          "x": 475.8937015533447,
+          "y": -11.60000228881836
+        }
+      ],
+      "id": "wire-1788287893102",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "34",
+        "x": 308.3763806431218,
+        "y": 45
+      },
+      "end": {
+        "componentId": "potentiometer_1788287668392_zllhki7lb",
+        "pinName": "SIG",
+        "x": 523.3999881744385,
+        "y": -11.60000228881836
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 526.8937015533447,
+          "y": 273.3499984741211
+        },
+        {
+          "x": 268.8937015533447,
+          "y": 273.3499984741211
+        },
+        {
+          "x": 268.8937015533447,
+          "y": 58
+        }
+      ],
+      "id": "wire-1788287913930",
+      "start": {
+        "componentId": "potentiometer_1788287697780_virl2nujy",
+        "pinName": "SIG",
+        "x": 526.8937015533447,
+        "y": 140.8499984741211
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "35",
+        "x": 308.3763806431218,
+        "y": 58
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 516.8937015533447,
+          "y": 172
+        }
+      ],
+      "id": "wire-1788287923979",
+      "start": {
+        "componentId": "potentiometer_1788287697780_virl2nujy",
+        "pinName": "GND",
+        "x": 516.8937015533447,
+        "y": 140.8499984741211
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 436.3763806431218,
+        "y": 172
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 536.8937015533447,
+          "y": 197.3499984741211
+        },
+        {
+          "x": 436,
+          "y": 197.3499984741211
+        }
+      ],
+      "id": "wire-1788287935404",
+      "start": {
+        "componentId": "potentiometer_1788287697780_virl2nujy",
+        "pinName": "VCC",
+        "x": 536.8937015533447,
+        "y": 140.8499984741211
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "3V3",
+        "x": 436.3763806431218,
+        "y": 185
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 260.8937015533447,
+          "y": 121
+        },
+        {
+          "x": 260.8937015533447,
+          "y": -51.650001525878906
+        },
+        {
+          "x": 357.8937015533447,
+          "y": -51.650001525878906
+        }
+      ],
+      "id": "wire-1788288169141",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "27",
+        "x": 308.3763806431218,
+        "y": 121
+      },
+      "end": {
+        "componentId": "pushbutton_1788288147573_p21ywdnpt",
+        "pinName": "2.r",
+        "x": 357.8937015533447,
+        "y": -76.6500015258789
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 244.89370155334473,
+          "y": -95.6500015258789
+        },
+        {
+          "x": 244.89370155334473,
+          "y": 172
+        }
+      ],
+      "id": "wire-1788288185242",
+      "start": {
+        "componentId": "pushbutton_1788288147573_p21ywdnpt",
+        "pinName": "1.l",
+        "x": 290.8937015533447,
+        "y": -95.6500015258789
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND",
+        "x": 308.3763806431218,
+        "y": 172
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 457.2937015533447,
+          "y": 185
+        }
+      ],
+      "id": "wire-1788288246449",
+      "start": {
+        "componentId": "mpu6050_1788288236230_37rfdriex",
+        "pinName": "VCC",
+        "x": 457.2937015533447,
+        "y": -126.8700015258789
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "3V3",
+        "x": 436.3763806431218,
+        "y": 185
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 451.8937015533447,
+          "y": -126.8700015258789
+        },
+        {
+          "x": 451.8937015533447,
+          "y": 172
+        }
+      ],
+      "id": "wire-1788288257818",
+      "start": {
+        "componentId": "mpu6050_1788288236230_37rfdriex",
+        "pinName": "GND",
+        "x": 447.69370155334474,
+        "y": -126.8700015258789
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 436.3763806431218,
+        "y": 172
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 468.4448613549486,
+          "y": -126.8700015258789
+        },
+        {
+          "x": 468.4448613549486,
+          "y": 20
+        }
+      ],
+      "id": "wire-1788288303997",
+      "start": {
+        "componentId": "mpu6050_1788288236230_37rfdriex",
+        "pinName": "SCL",
+        "x": 438.0937015533447,
+        "y": -126.8700015258789
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "22",
+        "x": 436.3763806431218,
+        "y": 19.999999999999996
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 436,
+          "y": 65.19163360422314
+        },
+        {
+          "x": 369.3251854210864,
+          "y": 65.19163360422314
+        },
+        {
+          "x": 369.3251854210864,
+          "y": -126.8700015258789
+        }
+      ],
+      "id": "wire-1788288323507",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "21",
+        "x": 436.3763806431218,
+        "y": 58
+      },
+      "end": {
+        "componentId": "mpu6050_1788288236230_37rfdriex",
+        "pinName": "SDA",
+        "x": 428.49370155334475,
+        "y": -126.8700015258789
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 671.80651810565,
+          "y": 57.19163360422314
+        },
+        {
+          "x": 756.0307845118649,
+          "y": 57.19163360422314
+        }
+      ],
+      "id": "wire-1788844961330",
+      "start": {
+        "componentId": "potentiometer_1788844871685_9hf8mxtt1",
+        "pinName": "GND",
+        "x": 671.80651810565,
+        "y": -142.26084602551177
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "GND",
+        "x": 756.0307845118649,
+        "y": 122.81851798015647
+      },
+      "color": "#000000",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 717.4121140907195,
+          "y": -85.32825194594118
+        },
+        {
+          "x": 909.4690312297943,
+          "y": -85.32825194594118
+        },
+        {
+          "x": 909.4690312297943,
+          "y": 133.8510105436705
+        }
+      ],
+      "id": "wire-1788844976582",
+      "start": {
+        "componentId": "potentiometer_1788844871685_9hf8mxtt1",
+        "pinName": "VCC",
+        "x": 691.80651810565,
+        "y": -142.26084602551177
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "3V3",
+        "x": 884.0307845118649,
+        "y": 135.81851798015646
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 681.80651810565,
+          "y": 21.81851798015647
+        }
+      ],
+      "id": "wire-1788845005023",
+      "start": {
+        "componentId": "potentiometer_1788844871685_9hf8mxtt1",
+        "pinName": "SIG",
+        "x": 681.80651810565,
+        "y": -142.26084602551177
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "32",
+        "x": 756.0307845118649,
+        "y": 21.81851798015647
+      },
+      "color": "#22c55e",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 964.8798270191239,
+          "y": -14.142985847106104
+        },
+        {
+          "x": 964.8798270191239,
+          "y": 109.56169778464458
+        },
+        {
+          "x": 873.2615552327595,
+          "y": 109.56169778464458
+        }
+      ],
+      "id": "wire-1788845156331",
+      "start": {
+        "componentId": "dfr_mq7_co_1788845072473_6orzv65q1",
+        "pinName": "GND",
+        "x": 1076.7980105365054,
+        "y": -14.142985847106104
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "GND2",
+        "x": 884.0307845118649,
+        "y": 122.81851798015647
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 729.985288306975,
+          "y": -145.6843912657722
+        },
+        {
+          "x": 729.985288306975,
+          "y": 120.85101054367051
+        }
+      ],
+      "id": "wire-1788845930057",
+      "start": {
+        "componentId": "potentiometer_1788845618975_p4bik1z7y",
+        "pinName": "GND",
+        "x": 779.2512594918911,
+        "y": -145.6843912657722
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "GND",
+        "x": 756.0307845118649,
+        "y": 122.81851798015647
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 799.2512594918911,
+          "y": -104.53469756037494
+        },
+        {
+          "x": 922.6356020693898,
+          "y": -104.53469756037494
+        },
+        {
+          "x": 922.6356020693898,
+          "y": 133.8510105436705
+        }
+      ],
+      "id": "wire-1788845956777",
+      "start": {
+        "componentId": "potentiometer_1788845618975_p4bik1z7y",
+        "pinName": "VCC",
+        "x": 799.2512594918911,
+        "y": -145.6843912657722
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "3V3",
+        "x": 884.0307845118649,
+        "y": 135.81851798015646
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 711.7364615610163,
+          "y": -145.6843912657722
+        },
+        {
+          "x": 711.7364615610163,
+          "y": 31.85101054367051
+        }
+      ],
+      "id": "wire-1788845970592",
+      "start": {
+        "componentId": "potentiometer_1788845618975_p4bik1z7y",
+        "pinName": "SIG",
+        "x": 789.2512594918911,
+        "y": -145.6843912657722
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "33",
+        "x": 756.0307845118649,
+        "y": 33.81851798015647
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 1068.7980105365054,
+          "y": -6.148989456329488
+        },
+        {
+          "x": 975.3292475474377,
+          "y": -6.148989456329488
+        },
+        {
+          "x": 975.3292475474377,
+          "y": 101.56169778464458
+        },
+        {
+          "x": 873.2615552327595,
+          "y": 101.56169778464458
+        }
+      ],
+      "id": "wire-1788846097651",
+      "start": {
+        "componentId": "dfr_mq7_co_1788845072473_6orzv65q1",
+        "pinName": "VCC",
+        "x": 1068.7980105365054,
+        "y": -14.142985847106104
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "3V3",
+        "x": 884.0307845118649,
+        "y": 135.81851798015646
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 893.7792585023408,
+          "y": 120.85101054367051
+        }
+      ],
+      "id": "wire-1788846387836",
+      "start": {
+        "componentId": "potentiometer_1788846346463_h1w2fiikz",
+        "pinName": "GND",
+        "x": 893.7792585023408,
+        "y": -142.34495453697392
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "GND2",
+        "x": 884.0307845118649,
+        "y": 122.81851798015647
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 946.4664834268693,
+          "y": -142.34495453697392
+        },
+        {
+          "x": 946.4664834268693,
+          "y": 126.26211003958521
+        },
+        {
+          "x": 873.2615552327595,
+          "y": 126.26211003958521
+        }
+      ],
+      "id": "wire-1788846402485",
+      "start": {
+        "componentId": "potentiometer_1788846346463_h1w2fiikz",
+        "pinName": "VCC",
+        "x": 913.7792585023408,
+        "y": -142.34495453697392
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "3V3",
+        "x": 884.0307845118649,
+        "y": 135.81851798015646
+      },
+      "color": "#cc0000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 903.7792585023408,
+          "y": -110.8856241897773
+        },
+        {
+          "x": 697.9024468932487,
+          "y": -110.8856241897773
+        },
+        {
+          "x": 697.9024468932487,
+          "y": 6.851010543670512
+        }
+      ],
+      "id": "wire-1788846423069",
+      "start": {
+        "componentId": "potentiometer_1788846346463_h1w2fiikz",
+        "pinName": "SIG",
+        "x": 903.7792585023408,
+        "y": -142.34495453697392
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "35",
+        "x": 756.0307845118649,
+        "y": 8.818517980156471
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 1046.8100608851112,
+          "y": 148.8499984741211
+        },
+        {
+          "x": 884.0307845118649,
+          "y": 148.8499984741211
+        }
+      ],
+      "id": "wire-1788846541663",
+      "start": {
+        "componentId": "dht22_1788846485859_c3mqt4fgu",
+        "pinName": "VCC",
+        "x": 1046.8100608851112,
+        "y": 147.40937741120612
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "3V3",
+        "x": 884.0307845118649,
+        "y": 135.81851798015646
+      },
+      "color": "#cc0000",
+      "autoRouted": true
+    },
+    {
+      "waypoints": [
+        {
+          "x": 1075.6100608851111,
+          "y": 209.25076778465973
+        },
+        {
+          "x": 717.4121140907195,
+          "y": 209.25076778465973
+        },
+        {
+          "x": 717.4121140907195,
+          "y": 120.85101054367051
+        }
+      ],
+      "id": "wire-1788846551941",
+      "start": {
+        "componentId": "dht22_1788846485859_c3mqt4fgu",
+        "pinName": "GND",
+        "x": 1075.6100608851111,
+        "y": 147.40937741120612
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "GND",
+        "x": 756.0307845118649,
+        "y": 122.81851798015647
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 1056.3100608851112,
+          "y": 140.8499984741211
+        },
+        {
+          "x": 1013.5817255912027,
+          "y": 140.8499984741211
+        },
+        {
+          "x": 1013.5817255912027,
+          "y": 85.2200056427551
+        },
+        {
+          "x": 873.2615552327595,
+          "y": 85.2200056427551
+        }
+      ],
+      "id": "wire-1788846644750",
+      "start": {
+        "componentId": "dht22_1788846485859_c3mqt4fgu",
+        "pinName": "SDA",
+        "x": 1056.3100608851112,
+        "y": 147.40937741120612
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "4",
+        "x": 884.0307845118649,
+        "y": 84.81851798015647
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 745.2615552327595,
+          "y": 217.25076778465973
+        },
+        {
+          "x": 421.58704848964584,
+          "y": 217.25076778465973
+        },
+        {
+          "x": 421.58704848964584,
+          "y": 172
+        }
+      ],
+      "id": "wire-1788847278050",
+      "start": {
+        "componentId": "esp32-2",
+        "pinName": "GND",
+        "x": 756.0307845118649,
+        "y": 122.81851798015647
+      },
+      "end": {
+        "componentId": "esp32",
+        "pinName": "GND2",
+        "x": 436.3763806431218,
+        "y": 172
+      },
+      "color": "#000000",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 344.9504895194315,
+          "y": 96
+        },
+        {
+          "x": 344.9504895194315,
+          "y": 65.19163360422314
+        },
+        {
+          "x": 675.3216788354707,
+          "y": 65.19163360422314
+        },
+        {
+          "x": 675.3216788354707,
+          "y": 76.80288020912023
+        },
+        {
+          "x": 756.0307845118649,
+          "y": 76.80288020912023
+        }
+      ],
+      "id": "wire-1788847623829",
+      "start": {
+        "componentId": "esp32",
+        "pinName": "25",
+        "x": 308.3763806431218,
+        "y": 96
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "26",
+        "x": 756.0307845118649,
+        "y": 59.81851798015647
+      },
+      "color": "#FFD700",
+      "autoRouted": false
+    },
+    {
+      "waypoints": [
+        {
+          "x": 975.3292475474377,
+          "y": -14.142985847106104
+        },
+        {
+          "x": 975.3292475474377,
+          "y": -59.49719082993628
+        },
+        {
+          "x": 756.0307845118649,
+          "y": -59.49719082993628
+        }
+      ],
+      "id": "wire-1788857746713",
+      "start": {
+        "componentId": "dfr_mq7_co_1788845072473_6orzv65q1",
+        "pinName": "AOUT",
+        "x": 1060.7980105365054,
+        "y": -14.142985847106104
+      },
+      "end": {
+        "componentId": "esp32-2",
+        "pinName": "VN",
+        "x": 756.0307845118649,
+        "y": -17.18148201984353
+      },
+      "color": "#22c55e",
+      "autoRouted": false
+    }
+  ],
+  "activeBoardId": "esp32"
+}
